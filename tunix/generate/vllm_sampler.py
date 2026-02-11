@@ -230,7 +230,6 @@ class VllmSampler(base_sampler.BaseSampler):  # pylint: disable=invalid-name
 
     args["data_parallel_size"] = data_parallel_size
     args["tensor_parallel_size"] = tensor_parallel_size
-    args["expert_parallel_size"] = config.expert_parallel_size
     args["async_scheduling"] = config.async_scheduling
 
     if config.max_num_batched_tokens is not None:
