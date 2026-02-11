@@ -86,6 +86,9 @@ class SglangJaxConfig:
   load_format: str = "auto"
   max_running_requests: int = None
 
+  # Logging knob to enable debugging at different verbosity levels.
+  log_level: str = "info"
+
 
 class SglangJaxSampler(base_sampler.BaseSampler):  # pylint: disable=invalid-name
   """A sampler for sglang-jax-style autoregressive decoding using JAX and NNX models.
@@ -194,6 +197,7 @@ class SglangJaxSampler(base_sampler.BaseSampler):  # pylint: disable=invalid-nam
     args["max_running_requests"] = config.max_running_requests
     args["enable_engine_loop_run_forever_daemon"] = True
 
+    args["log_level"] = config.log_level
     return args
 
   def _validate_config(self, config: SglangJaxConfig):
@@ -226,6 +230,18 @@ class SglangJaxSampler(base_sampler.BaseSampler):  # pylint: disable=invalid-nam
       ].tp_worker.worker.model_runner
     else:
       return None
+
+  @property
+  def mesh(self) -> jax.sharding.Mesh:
+    if hasattr(self._model_runner, "mesh") and isinstance(
+        self._model_runner.mesh, jax.sharding.Mesh
+    ):
+      return self._model_runner.mesh
+    else:
+      raise AttributeError(
+          "SGLang model runner doesn't have mesh or mesh is not a"
+          " jax.sharding.Mesh."
+      )
 
   @property
   def transformer(self):

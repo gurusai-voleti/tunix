@@ -1,4 +1,4 @@
-# Copyright 2025 Google LLC
+# Copyright 2026 Google LLC
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -18,27 +18,29 @@ from __future__ import annotations
 
 import abc
 import asyncio
-from concurrent import futures
 import contextlib
 import dataclasses
 import itertools
 import queue
-from typing import Any, AsyncIterator, Callable, Coroutine, Dict, Generic, Iterable, Iterator, List, Sequence, TypeVar
+import threading
+from typing import Any, AsyncIterator, Callable, Dict, Generic, Iterable, Iterator, List, Sequence, Type, TypeVar
 
 from absl import logging
 import flax
 import jax
+from tunix.rl import reward_manager  # pylint: disable=unused-import
 from jax import typing
 import jax.numpy as jnp
 import numpy as np
 from tunix.rl import algorithm_config as algo_config_lib
 from tunix.rl import common
 from tunix.rl import function_registry
-from tunix.rl import reward_manager
 from tunix.rl import rl_cluster as rl_cluster_lib
 from tunix.rl import utils as rl_utils
 from tunix.rl.agentic import utils as agentic_utils
+from tunix.rl.agentic.agents import base_agent
 from tunix.rl.agentic.agents import model_agent
+from tunix.rl.agentic.environments import base_environment
 from tunix.rl.agentic.environments import task_environment
 from tunix.rl.agentic.pipeline import rollout_orchestrator
 from tunix.rl.agentic.rewards import reward
@@ -68,6 +70,7 @@ class AgenticRLConfig(algo_config_lib.AlgorithmConfig):
       policy update.
     num_generations: Number of samples per prompt.
     num_iterations: Number of iterations per batch.
+    episode_timeout: Timeout for each episode in seconds.
   """
 
   system_prompt: str = ""
@@ -75,6 +78,7 @@ class AgenticRLConfig(algo_config_lib.AlgorithmConfig):
   off_policy_steps: int = 0
   num_generations: int = 1
   num_iterations: int = 1
+  episode_timeout: float = 1800.0
 
 
 TConfig = TypeVar("TConfig", bound=AgenticRLConfig)
@@ -111,6 +115,14 @@ class AgenticRLLearner(abc.ABC, Generic[TConfig]):
       chat_parser: Any | None = None,
       metric_fns: Sequence[MetricFn] | None = None,
       data_shuffle_seed: int | None = None,
+      agent_class: Type[
+          base_agent.ConversationAgentBase
+      ] = model_agent.ModelAgent,
+      agent_kwargs: Dict[str, Any] | None = None,
+      env_class: Type[
+          base_environment.BaseTaskEnv
+      ] = task_environment.TaskEnvironment,
+      env_kwargs: Dict[str, Any] | None = None,
   ):
     """Initializes the `AgenticRLLearner`.
 
@@ -121,6 +133,10 @@ class AgenticRLLearner(abc.ABC, Generic[TConfig]):
       chat_parser: A parser to handle chat message formatting.
       metric_fns: Metric functions.
       data_shuffle_seed: Seed for data shuffling.
+      agent_class: User defined agent class.
+      agent_kwargs: Keyword arguments for the agent class.
+      env_class: User defined environment class.
+      env_kwargs: Keyword arguments for the environment class.
     """
     self.rl_cluster = rl_cluster
     self.algo_config = algo_config
@@ -145,6 +161,11 @@ class AgenticRLLearner(abc.ABC, Generic[TConfig]):
         if data_shuffle_seed is not None
         else None
     )
+
+    self.agent_class = agent_class
+    self.agent_kwargs = agent_kwargs or {}
+    self.env_class = env_class
+    self.env_kwargs = env_kwargs or {}
 
     self._training_config = self.rl_cluster.cluster_config.training_config
 
@@ -172,7 +193,6 @@ class AgenticRLLearner(abc.ABC, Generic[TConfig]):
             rl_cluster_lib.Role.ROLLOUT
         ]
     )
-    self.executor = futures.ThreadPoolExecutor(max_workers=3)
     self._last_iter_step = self.rl_cluster.actor_trainer.iter_steps
 
     self._rollout_micro_batch_size = (
@@ -188,6 +208,17 @@ class AgenticRLLearner(abc.ABC, Generic[TConfig]):
     self.policy_version = 0
     self._rollout_sync_lock = agentic_utils.RolloutSyncLock()
     self._full_batch_size = 0
+
+    loop_queue = queue.Queue()
+
+    def run_loop_forever():
+      loop = agentic_utils.get_or_create_loop()
+      loop_queue.put(loop)
+      loop.run_forever()
+
+    loop_thread = threading.Thread(target=run_loop_forever, daemon=True)
+    loop_thread.start()
+    self.loop = loop_queue.get()
 
   def _compute_rewards(
       self,
@@ -283,9 +314,9 @@ class AgenticRLLearner(abc.ABC, Generic[TConfig]):
 
         yield micro_batch
 
-  def _make_agent_env_pair(
-      self, single_example: TrainingInputT, group_id: int | None = None
-  ) -> tuple[model_agent.ModelAgent, task_environment.TaskEnvironment]:
+  def _create_agent_env_pair(
+      self, single_example: TrainingInputT, group_id: int
+  ) -> tuple[base_agent.ConversationAgentBase, base_environment.BaseTaskEnv]:
     """Constructs an (agent, environment) pair for a single input sample.
 
     This is used to set up a rollout for one generation within a group.
@@ -296,36 +327,35 @@ class AgenticRLLearner(abc.ABC, Generic[TConfig]):
         prompt.
 
     Returns:
-      A tuple containing a configured `ModelAgent` and `TaskEnvironment`.
+      A tuple of agent and environment.
     """
-
-    question_text = single_example["question"][0]
-    # Embed original input to avoid materializing the dataset in producer.
-    task = {"question": question_text, "original_input": single_example}
-    if group_id is not None:
-      task["group_id"] = group_id
-    # Pass along other metadata from the original example.
-    for key, value in single_example.items():
-      if key not in ["prompts", "original_input"]:
-        task[key] = value[0]
-    agent = model_agent.ModelAgent(system_prompt=self.algo_config.system_prompt)
-    # TODO: b/456528861 - Support both single-turn and multi-turn from config.
-    env = task_environment.TaskEnvironment(
-        task=task,
-        reward_fn=reward.dummy_reward,
-        max_steps=1,
+    agent = self.agent_class(
+        **{"system_prompt": self.algo_config.system_prompt, **self.agent_kwargs}
+    )  # if agent_kwargs contains "system_prompt", it will be honored.
+    env = self.env_class(
+        single_example, **{"group_id": group_id, **self.env_kwargs}
     )
     return agent, env
 
-  def _model_call(self, chat_lists, env: Any = None):
+  def _model_call(
+      self, chat_lists: List[Dict[str, str]], env: Any = None
+  ) -> str:
     """Calls model generation."""
     version = self.policy_version
 
     if env:
       env.task["policy_version"] = version
+
+    if self.chat_parser:
+      chat_lists = self.chat_parser.parse(
+          messages=chat_lists,
+          add_generation_prompt=True,
+          is_first_msg=True,  # no op if system msg is populated in reset
+      )
+
     result = self.rl_cluster.generate(
         prompts=chat_lists,
-        apply_chat_template=True,
+        apply_chat_template=False if self.chat_parser else True,
         mode=rl_cluster_lib.Mode.TRAIN,
     )
 
@@ -333,15 +363,16 @@ class AgenticRLLearner(abc.ABC, Generic[TConfig]):
 
   def _build_orchestrator(self) -> rollout_orchestrator.RolloutOrchestrator:
     """Builds and configures a RolloutOrchestrator for parallel rollouts."""
-    engine_defaults = dict(
+    engine_kwargs = dict(
         model_call=self._model_call,
         final_reward_fn=reward.dummy_reward,
         tokenizer=self.tokenizer,
         chat_parser=self.chat_parser,
+        timeout=self.algo_config.episode_timeout,
     )
     return rollout_orchestrator.RolloutOrchestrator(
         engine_cls=trajectory_collect_engine.TrajectoryCollectEngine,
-        engine_defaults=engine_defaults,
+        engine_kwargs=engine_kwargs,
         max_concurrency=self.algo_config.max_concurrency,
         rollout_sync_lock=self._rollout_sync_lock,
     )
@@ -373,12 +404,12 @@ class AgenticRLLearner(abc.ABC, Generic[TConfig]):
       i = 0
       if is_async_iterator:
         async for single_example in prompt_iterator:
-          agent, env = self._make_agent_env_pair(single_example, group_id=i)
+          agent, env = self._create_agent_env_pair(single_example, group_id=i)
           yield agent, env
           i += 1
       else:
         for single_example in prompt_iterator:
-          agent, env = self._make_agent_env_pair(single_example, group_id=i)
+          agent, env = self._create_agent_env_pair(single_example, group_id=i)
           yield agent, env
           i += 1
 
@@ -387,7 +418,7 @@ class AgenticRLLearner(abc.ABC, Generic[TConfig]):
         orchestrator.run_producers_from_stream(
             pairs_stream=pairs_stream_generator(),
             group_size=self.algo_config.num_generations,
-            group_key=lambda i, env, traj: env.task["group_id"],
+            group_key=lambda i, env, traj: env.extra_kwargs["group_id"],
             num_episodes=num_generations,
             collect_mode=collect_mode,
         )
@@ -520,19 +551,6 @@ class AgenticRLLearner(abc.ABC, Generic[TConfig]):
     """Returns the number of generations per prompt."""
     return self.algo_config.num_generations
 
-  @staticmethod
-  def _run_async(coro: Coroutine[Any, Any, Any]) -> Any:
-    """Runs a coroutine, handling existing event loops correctly."""
-    try:
-      loop = asyncio.get_running_loop()
-    except RuntimeError:
-      # asyncio.get_running_loop() raises RuntimeError if no loop is running.
-      # If no loop is running, start a new one using asyncio.run().
-      return asyncio.run(coro)
-    else:
-      # If a loop is already running, use it to run the coroutine.
-      return loop.run_until_complete(coro)
-
   async def _producer(
       self,
       orchestrator,
@@ -662,9 +680,9 @@ class AgenticRLLearner(abc.ABC, Generic[TConfig]):
         prompt_queue.put(None)
         break
 
-    producer_future = self.executor.submit(
-        self._run_async,
+    producer_future = asyncio.run_coroutine_threadsafe(
         self._producer(orchestrator, prompt_queue, train_data_queue),
+        self.loop,
     )
 
     # 2. Consume training examples and train.
@@ -741,8 +759,8 @@ class AgenticRLLearner(abc.ABC, Generic[TConfig]):
             eval_examples.extend(train_examples)
           return eval_examples
 
-        eval_future = self.executor.submit(
-            self._run_async, _eval_runner_async(eval_orchestrator)
+        eval_future = asyncio.run_coroutine_threadsafe(
+            _eval_runner_async(eval_orchestrator), self.loop
         )
         eval_examples = eval_future.result()
         self._eval_iter_steps += 1

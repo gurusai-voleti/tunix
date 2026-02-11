@@ -15,7 +15,7 @@ Tunix supports the following models:
 | Llama 3.1 | 8B, 70B, 405B |
 | Llama 3.2 | 1B, 3B |
 | Qwen 2.5 | 0.5B, 1.5B, 3B, 7B |
-| Qwen 3 | 0.6B, 1.7B, 4B, 8B, 14B, 30B |
+| Qwen 3 | 0.6B, 1.7B, 4B, 8B, 14B, 30B, 32B |
 
 ### Model Sources
 
@@ -48,7 +48,7 @@ with mesh:
 ```
 
 ## Fully optimized models
-Model optimization is critical for efficient model execution. This includes optimal shardings on TPUs, optimization with Pallal kernels, etc. Tunix provides a lightweight suite of models which is only optimized to some extent. Integration of Tunix and [Maxtext](https://github.com/AI-Hypercomputer/maxtext) enables users to run the RL workloads with fully optimized models. Refer to the [single-host](https://github.com/AI-Hypercomputer/maxtext/blob/main/docs/tutorials/posttraining/rl.md) and [multi-host](https://github.com/AI-Hypercomputer/maxtext/blob/main/docs/tutorials/posttraining/rl_on_multi_host.md) tutorial on how to run an optimized model RL workload with Maxtext and Tunix.
+Model optimization is critical for efficient model execution. This includes optimal shardings on TPUs, optimization with Pallas kernels, etc. Tunix provides a lightweight suite of models which is only optimized to some extent. Integration of Tunix and [Maxtext](https://github.com/AI-Hypercomputer/maxtext) enables users to run the RL workloads with fully optimized models. Refer to the [single-host](https://github.com/AI-Hypercomputer/maxtext/blob/main/docs/tutorials/posttraining/rl.md) and [multi-host](https://github.com/AI-Hypercomputer/maxtext/blob/main/docs/tutorials/posttraining/rl_on_multi_host.md) tutorial on how to run an optimized model RL workload with Maxtext and Tunix.
 
 ## Adding a new model
 You can add new models to Tunix codebase by following the Tunix convention.

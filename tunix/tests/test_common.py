@@ -30,6 +30,7 @@ import numpy as np
 import qwix
 import tenacity
 from tunix.rl import reshard
+from tunix.utils import compat
 from tunix.utils import env_utils
 
 import sentencepiece as spm
@@ -86,12 +87,16 @@ class Decoder(nnx.Module):
         out_features=32,
         rngs=rngs,
         kernel_init=nnx.with_partitioning(kernel_init_fn, ('fsdp', 'tp')),
+        bias_init=nnx.with_partitioning(nnx.initializers.zeros_init(), ('tp',)),
     )
     self.w2 = nnx.Linear(
         in_features=32,
         out_features=16,
         rngs=rngs,
         kernel_init=nnx.with_partitioning(kernel_init_fn, ('tp', 'fsdp')),
+        bias_init=nnx.with_partitioning(
+            nnx.initializers.zeros_init(), ('fsdp',)
+        ),
     )
 
   def __call__(self, x):
@@ -122,7 +127,7 @@ class ToyTransformer(nnx.Module):
   ):
     self.config = config
     self.emb = nnx.Embed(config.vocab_size, 16, rngs=rngs)
-    self.layers = nnx.List(
+    self.layers = compat.ModuleList(
         [Decoder(rngs=rngs) for _ in range(config.num_layers)]
     )
     self.lm_head = nnx.Linear(

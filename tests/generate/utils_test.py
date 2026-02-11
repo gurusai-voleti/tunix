@@ -820,14 +820,13 @@ class UtilsTest(parameterized.TestCase):
     self.assertFalse(hasattr(dst_state_mixed['decoder'], 'layer1'))
 
   def test_transfer_state_directly_with_plain_dicts(self):
-    """Tests transfer with plain dicts, nnx.State, and various variables."""
+    """Tests transfer with plain dicts and various variables."""
     src_state = {
         'decoder': {
-            'layer0':
-                nnx.State({
+            'layer0': {
                     'weight': nnx.Param(jnp.array(1.0)),
                     'some_variable': nnx.Variable(jnp.array([1, 2])),
-                }),
+                },
             'extra_layer': {
                 'sub': {
                     'value': nnx.Param(jnp.array(3.0))
@@ -838,11 +837,10 @@ class UtilsTest(parameterized.TestCase):
     }
     dst_state = {
         'decoder': {
-            'layer0':
-                nnx.State({
+            'layer0': {
                     'weight': nnx.Param(jnp.array(0.0)),
                     'some_variable': nnx.Variable(jnp.array([0, 0])),
-                }),
+                },
             'layer1': {
                 'weight': nnx.Param(jnp.array(0.0))
             },  # untouched

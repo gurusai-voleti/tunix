@@ -15,6 +15,7 @@
 
 """Utility functions for sampler."""
 
+from collections import abc
 import functools
 import gc
 import logging
@@ -758,9 +759,27 @@ def transfer_state_with_mappings(
 
 
 def _slice_scanned_param(
-    src_val: Any, tgt_val: Any, slice_idx: int, key_path: str
-) -> Any:
-  """Slices a scanned parameter dynamically detecting the scan axis."""
+    src_val: jax.Array | np.ndarray | Any,
+    tgt_val: jax.Array | np.ndarray | Any,
+    slice_idx: int,
+    key_path: str,
+) -> jax.Array | np.ndarray | Any:
+  """Slices a scanned parameter dynamically detecting the scan axis.
+
+  This helper finds the dimension in src_val that needs to be sliced to match
+  tgt_val's shape. It is used when transferring weights from a scanned
+  representation (e.g., MaxText) to an unrolled one (e.g., vLLM).
+
+  Args:
+      src_val: The source array (scanned) to slice from.
+      tgt_val: The target array whose shape we want to match.
+      slice_idx: The index along the scanned axis to extract.
+      key_path: The dot-separated path to the parameter for debugging.
+
+  Returns:
+      The sliced array matching the target shape, or the original src_val if
+      slicing failed or was unnecessary.
+  """
   if not (hasattr(src_val, 'shape') and hasattr(tgt_val, 'shape')):
     return src_val
 
@@ -790,11 +809,16 @@ def _slice_scanned_param(
         key_path, src_shape, tgt_shape,
     )
 
-  # Fallback
+  # Fallback to direct slicing if the above logic fails, which may work for simple cases
   try:
     return src_val[slice_idx]
 
-  except (IndexError, TypeError):
+  except (IndexError, TypeError) as e:
+    logging.debug(
+        "Direct slicing fallback failed for '%s' (slice_idx=%d). "
+        "Error: %s. Using original value.",
+        key_path, slice_idx, e
+    )
     return src_val
 
 
@@ -825,14 +849,14 @@ def transfer_state_directly(
     return hasattr(obj, key)
 
   # Unwrap Source (Remove 'base' wrapper from MaxText)
-  if isinstance(src_state, (dict, nnx.State, nnx.Dict)) and safe_has_key(
+  if isinstance(src_state, abc.Mapping) and safe_has_key(
       src_state, 'base'
   ):
     logging.info("Unwrapping 'base' key from source state.")
     src_state = src_state['base']
 
   # Unwrap Target (Remove nested 'model' wrappers from vLLM)
-  while isinstance(dst_state, (dict, nnx.State, nnx.Dict)) and safe_has_key(
+  while isinstance(dst_state, abc.Mapping) and safe_has_key(
       dst_state, 'model'
   ):
     logging.info("Unwrapping nested 'model' key from target state.")
@@ -844,11 +868,9 @@ def transfer_state_directly(
     # Unwrap NNX containers
     if hasattr(node, 'to_pure_dict'):
       node = node.to_pure_dict()
-    elif isinstance(node, (nnx.Dict, nnx.State)):
-      node = dict(node)
 
     # Recurse into dicts
-    if isinstance(node, dict):
+    if isinstance(node, abc.Mapping):
       return {k: to_pure_spec(v) for k, v in node.items()}
 
     # Unwrap Variables
@@ -859,11 +881,16 @@ def transfer_state_directly(
 
     return node
 
-  # Helper: Intersect Trees (Handle KVCache/RNG mismatches and Scanned Layers)
-  def intersect_trees(src: Any, tgt_spec: Any) -> Tuple[Any, Any]:
-    """Optimized intersection using flat dictionary traversal."""
+  def intersect_trees(
+      src: Mapping[str, Any],
+      tgt_spec: Mapping[str, Any],
+  ) -> Tuple[Mapping[str, Any], Mapping[str, Any]]:
+    """Optimized intersection (Handle KVCache/RNG mismatches and Scanned Layers).
+
+    Uses flat dictionary traversal for efficiency.
+    """
     # Fast path for non-dict inputs (leaves)
-    if not isinstance(src, dict) or not isinstance(tgt_spec, dict):
+    if not isinstance(src, abc.Mapping) or not isinstance(tgt_spec, abc.Mapping):
       return src, tgt_spec
 
     # Flatten both structures to (path_tuple) -> value
@@ -902,29 +929,23 @@ def transfer_state_directly(
             break
 
       if match_index != -1:
+        # Check different candidate path formats for scanned layers
         # Candidate A: Replace 'layers_X' with 'layers' (Standard MaxText)
-        # e.g. ('decoder', 'layers_0', 'mlp') -> ('decoder', 'layers', 'mlp')
         candidate_a = list(key_tuple)
         candidate_a[match_index] = 'layers'
-        candidate_a = tuple(candidate_a)
-
-        if candidate_a in src_flat:
-          src_val = src_flat[candidate_a]
-          filtered_src_flat[key_tuple] = _slice_scanned_param(
-              src_val, tgt_val, layer_idx, str(key_tuple)
-          )
-          filtered_tgt_flat[key_tuple] = tgt_val
-          continue
 
         # Candidate B: Remove 'layers_X' (Implicit Container / GPT-OSS)
-        # e.g. ('layers', 'layers_0', 'mlp') -> ('layers', 'mlp') 
-        # or ('layers_0', 'mlp') -> ('mlp')
         candidate_b = list(key_tuple)
         candidate_b.pop(match_index)
-        candidate_b = tuple(candidate_b)
 
-        if candidate_b in src_flat:
-          src_val = src_flat[candidate_b]
+        found_candidate = None
+        for cand in [tuple(candidate_a), tuple(candidate_b)]:
+          if cand in src_flat:
+            found_candidate = cand
+            break
+
+        if found_candidate:
+          src_val = src_flat[found_candidate]
           filtered_src_flat[key_tuple] = _slice_scanned_param(
               src_val, tgt_val, layer_idx, str(key_tuple)
           )
@@ -951,13 +972,10 @@ def transfer_state_directly(
   )
   nnx.update(dst_state, resharded_weights)
 
-  # Explicit cleanup
+  # Explicitly free memory
   del resharded_weights
   del final_source
   gc.collect()
-
-  # Wait for completion to avoid HBM ballooning
-  jax.tree.leaves(dst_state)[0].block_until_ready()
 
 
 def verify_state_closeness(golden_state, state, atol=1e-2):
