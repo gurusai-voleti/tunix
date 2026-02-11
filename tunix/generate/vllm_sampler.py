@@ -68,6 +68,8 @@ class VllmConfig:
   async_scheduling: bool = False
   tensor_parallel_size: int = -1
   data_parallel_size: int = -1
+  expert_parallel_size: int = 1
+  enable_expert_parallelism: bool = False
   enable_dp_attention: bool = False
   max_num_batched_tokens: Optional[int] = None
   max_num_seqs: Optional[int] = None
@@ -189,15 +191,20 @@ class VllmSampler(base_sampler.BaseSampler):  # pylint: disable=invalid-name
     """Setup vllm config from Tunix Vllm config."""
     tensor_parallel_size = config.tensor_parallel_size
     data_parallel_size = config.data_parallel_size
+    expert_parallel_size = config.expert_parallel_size
     total_mesh_devices = self._find_total_size(config.mesh)
 
     if config.tensor_parallel_size == -1 and config.data_parallel_size == -1:
-      tensor_parallel_size = total_mesh_devices
+      tensor_parallel_size = total_mesh_devices // expert_parallel_size
       data_parallel_size = 1
     elif config.tensor_parallel_size == -1:
-      tensor_parallel_size = total_mesh_devices // data_parallel_size
+      tensor_parallel_size = (
+          total_mesh_devices // (data_parallel_size * expert_parallel_size)
+      )
     elif config.data_parallel_size == -1:
-      data_parallel_size = total_mesh_devices // tensor_parallel_size
+      data_parallel_size = (
+          total_mesh_devices // (tensor_parallel_size * expert_parallel_size)
+      )
 
     args = {}
     # Init vLLM model with random weights to speed up bootstrap time, because
@@ -212,6 +219,7 @@ class VllmSampler(base_sampler.BaseSampler):  # pylint: disable=invalid-name
 
     args["data_parallel_size"] = data_parallel_size
     args["tensor_parallel_size"] = tensor_parallel_size
+    args["expert_parallel_size"] = config.expert_parallel_size
     args["async_scheduling"] = config.async_scheduling
 
     if config.max_num_batched_tokens is not None:
@@ -224,11 +232,14 @@ class VllmSampler(base_sampler.BaseSampler):  # pylint: disable=invalid-name
     if config.lora_config is not None:
       args["additional_config"]["lora_config"] = config.lora_config
     device_indexes = config.mesh.device_ids.flatten().tolist()
+    sharding_strategy = {
+        "device_indexes": device_indexes,
+        "enable_dp_attention": config.enable_dp_attention,
+    }
+    if config.enable_expert_parallelism:
+      sharding_strategy["expert_parallel_size"] = config.expert_parallel_size
     args["additional_config"]["sharding"] = {
-        "sharding_strategy": {
-            "device_indexes": device_indexes,
-            "enable_dp_attention": config.enable_dp_attention,
-        }
+        "sharding_strategy": sharding_strategy,
     }
 
     # Add support for "hf_config_path" and "additional_config" which are
