@@ -182,6 +182,7 @@ class PerfTracer(NoopTracer):
       span.span_group_print(timeline.root, self._born)
 
   def export(self) -> MetricsT:
+    self.synchronize()
     if self._export_fn is not None:
       query = PerfSpanQuery(self._get_timelines(), self._main_thread_id)
       return self._export_fn(query)
@@ -371,7 +372,7 @@ class DeviceTimeline(Timeline):
   def wait_pending_spans(self) -> None:
     for t in self._threads:
       t.join()
-
+    self._threads.clear()
 
 class BatchDeviceTimeline:
 

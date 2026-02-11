@@ -951,6 +951,14 @@ def transfer_state_directly(
   )
   nnx.update(dst_state, resharded_weights)
 
+  # Explicit cleanup
+  del resharded_weights
+  del final_source
+  gc.collect()
+
+  # Wait for completion to avoid HBM ballooning
+  jax.tree.leaves(dst_state)[0].block_until_ready()
+
 
 def verify_state_closeness(golden_state, state, atol=1e-2):
   """Check if the golden NNX state is close to the other NNX state.
